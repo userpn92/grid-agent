@@ -1,0 +1,10 @@
+title = "gitleaks config"
+
+[extend]
+useDefault = true
+
+# Allow-list only CONFIRMED false positives, as narrowly as possible. Example:
+# [[allowlists]]
+# description = "placeholder value in the example env file"
+# paths = ['''^\.env\.example$''']
+# regexes = ['''CHANGE-ME''']
