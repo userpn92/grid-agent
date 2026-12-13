@@ -11,7 +11,7 @@ requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
     "mcp>=2,<3", "pandas", "scipy", "requests",
-    "entsoe-mcp @ git+https://github.com/userpn92/entsoe-mcp@8d27d26799f9d86b040e9d950ef4cc24b65c5ec6",
+    "entsoe-mcp @ git+https://github.com/userpn92/entsoe-mcp@03162a872f14cc5cc8559799f3cee1b753182f4b",
 ]
 
 [project.optional-dependencies]

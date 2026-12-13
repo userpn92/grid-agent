@@ -111,3 +111,20 @@ def test_decision_log_records_outcomes_without_price_data(tmp_path):
         ("submit_schedule", "allowed")]
     assert records[1]["reason"].startswith("approval required")
     assert str(s.prices[0]) not in text
+
+
+def test_concurrent_submissions_of_one_approval_land_once(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    _, approver, queue, gate = make(tmp_path)
+    s = schedule()
+    approval = approver.approve(s, "operator")
+
+    def attempt(_):
+        try:
+            return gate.submit(s, approval)
+        except Denied:
+            return None
+
+    with ThreadPoolExecutor(8) as ex:
+        results = list(ex.map(attempt, range(16)))
+    assert sum(r is not None for r in results) == 1 and len(queue.accepted) == 1

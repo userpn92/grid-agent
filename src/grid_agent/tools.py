@@ -7,11 +7,12 @@ orchestrator side, and `submit_schedule` looks it up. A model can therefore neit
 reuse an approval, whatever it is told to do."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
 import tempfile
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable
@@ -20,7 +21,7 @@ import pandas as pd
 from entsoe_mcp.zones import resolve
 from mcp import Client, StdioServerParameters
 
-from .battery import Battery, IncompleteData, Schedule, plan_day
+from .battery import Battery, IncompleteData, Schedule, ScheduleError, check_schedule, plan_day
 from .gate import Approval, Approver, Denied, Gate, SimulatedDispatchQueue
 from .runlog import fingerprint
 
@@ -59,19 +60,21 @@ class ToolResult:
     outcome: str = "ok"          # ok | error | denied
 
 
-def _windows(starts: tuple[str, ...], values: tuple[float, ...], dt: float) -> list[str]:
-    """Merge consecutive active steps into 'HH:MM-HH:MM' local-time windows."""
-    out, begin, prev_end = [], None, None
-    ts = [pd.Timestamp(s) for s in starts]
+def _windows(starts: tuple[str, ...], values: tuple[float, ...], dt: float, tz: str) -> list[str]:
+    """Merge consecutive active steps into 'HH:MM-HH:MM' windows in the zone's wall clock.
+    Steps are added in absolute time, so a window that ends at a clock change is labelled with
+    a time that exists (03:00 does not exist on the day the clocks go forward)."""
+    ts = pd.to_datetime(list(starts), utc=True).tz_convert(tz)
+    out, begin, end = [], None, None
     for t, v in zip(ts, values):
         if v > 1e-6:
             if begin is None:
                 begin = t
-            prev_end = t + pd.Timedelta(hours=dt)
+            end = t + pd.Timedelta(hours=dt)
         elif begin is not None:
-            out.append(f"{begin:%H:%M}-{prev_end:%H:%M}"); begin = None
+            out.append(f"{begin:%H:%M}-{end:%H:%M}"); begin = None
     if begin is not None:
-        out.append(f"{begin:%H:%M}-{prev_end:%H:%M}")
+        out.append(f"{begin:%H:%M}-{end:%H:%M}")
     return out
 
 
@@ -88,8 +91,18 @@ class ToolBox:
     @asynccontextmanager
     async def open(cls, csv_path: Path | str, workdir: Path | str | None = None,
                    gate_cls: type[Gate] = Gate):
-        work = Path(workdir) if workdir else Path(tempfile.mkdtemp(prefix="grid-agent-"))
-        work.mkdir(parents=True, exist_ok=True)
+        with ExitStack() as stack:
+            if workdir:
+                work = Path(workdir)
+            else:                                    # removed again when the toolbox closes
+                work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="grid-agent-")))
+            work.mkdir(parents=True, exist_ok=True)
+            async with cls._connect(csv_path, work, gate_cls) as box:
+                yield box
+
+    @classmethod
+    @asynccontextmanager
+    async def _connect(cls, csv_path, work: Path, gate_cls):
         params = StdioServerParameters(
             command=sys.executable, args=["-m", "entsoe_mcp.server"],
             env={"ENTSOE_MCP_CSV": str(csv_path), "ENTSOE_MCP_AUDIT_LOG": str(work / "mcp-audit.jsonl"),
@@ -157,17 +170,21 @@ class ToolBox:
         index = pd.to_datetime([p["start"] for p in body["prices"]], utc=True).tz_convert(z.tz)
         prices = pd.Series([p["eur_per_mwh"] for p in body["prices"]], index=index)
         try:
-            schedule = plan_day(prices, key, date, battery)
+            # the solver is synchronous: keep it off the event loop
+            schedule = await asyncio.to_thread(plan_day, prices, key, date, battery)
+            check_schedule(schedule)         # never present a plan the gate would reject
         except IncompleteData as e:
             return ToolResult(f"Cannot plan: {e}", True, "error")
+        except ScheduleError as e:
+            return ToolResult(f"Cannot plan: the schedule broke a physical limit ({e}).", True, "error")
         sid = schedule.digest()[:12]
         self.schedules[sid] = schedule
         summary = {
             "schedule_id": sid, "zone": key, "day": date, "steps": len(schedule.starts),
             "resolution_minutes": round(schedule.dt_hours * 60),
             "expected_revenue_eur": round(schedule.revenue_eur(), 2),
-            "charge_windows": _windows(schedule.starts, schedule.charge_mw, schedule.dt_hours),
-            "discharge_windows": _windows(schedule.starts, schedule.discharge_mw, schedule.dt_hours),
+            "charge_windows": _windows(schedule.starts, schedule.charge_mw, schedule.dt_hours, z.tz),
+            "discharge_windows": _windows(schedule.starts, schedule.discharge_mw, schedule.dt_hours, z.tz),
             "battery": {"power_mw": battery.power_mw, "energy_mwh": battery.energy_mwh},
             "status": "planned, not submitted. Submission needs human approval."}
         return ToolResult(json.dumps(summary), False, "ok")

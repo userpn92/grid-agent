@@ -8,9 +8,10 @@ from dataclasses import asdict, dataclass
 import numpy as np
 import pandas as pd
 from scipy import sparse
-from scipy.optimize import linprog
+from scipy.optimize import Bounds, LinearConstraint, milp
 
 TOL = 1e-6
+SUPPORTED_STEPS_MINUTES = (15, 30, 60)
 
 
 class ScheduleError(ValueError):
@@ -54,10 +55,12 @@ class Schedule:
     battery: Battery
 
     def digest(self) -> str:
-        """Fingerprint of everything an approval must be bound to."""
+        """Fingerprint of everything an approval is bound to: the dispatch, the prices it was
+        planned on (so the revenue the operator saw), and the battery."""
         body = {"zone": self.zone, "day": self.day, "starts": self.starts, "dt": self.dt_hours,
                 "c": [round(x, 6) for x in self.charge_mw],
                 "d": [round(x, 6) for x in self.discharge_mw],
+                "p": [round(x, 4) for x in self.prices],
                 "battery": asdict(self.battery)}
         return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
@@ -68,49 +71,74 @@ class Schedule:
 
 
 def require_complete_day(prices: pd.Series, day: str) -> float:
-    """Return the step length in hours, or raise if the local day has gaps or extra points."""
+    """Return the step length in hours, or raise if the prices are not exactly the grid of one
+    local day: right start, one regular step, no gaps, no duplicates, no extra points. A day
+    with a clock change has 23 or 25 hours of steps."""
     if prices.empty:
         raise IncompleteData(f"no prices for {day}")
-    tz = prices.index.tz
-    lo = pd.Timestamp(day, tz=tz)
-    hi = pd.Timestamp(pd.Timestamp(day) + pd.Timedelta(days=1), tz=tz)
-    steps = prices.index.to_series().diff().dropna()
-    if steps.empty:
+    if prices.index.tz is None:
+        raise IncompleteData("prices must carry a time zone")
+    if prices.isna().any():
+        raise IncompleteData(f"prices for {day} contain missing values")
+    if len(prices) < 2:
         raise IncompleteData(f"only one price for {day}")
-    step = steps.mode().iloc[0]
-    expected = int((hi - lo) / step)  # 23 or 25 hours on a clock-change day
-    if len(prices) != expected or prices.index[0] != lo or prices.isna().any():
-        raise IncompleteData(f"prices for {day} are incomplete: {len(prices)} of {expected}")
+    step = prices.index.to_series().diff().dropna().mode().iloc[0]
+    minutes = int(step.total_seconds() // 60)
+    if minutes not in SUPPORTED_STEPS_MINUTES:
+        raise IncompleteData(f"unsupported resolution of {minutes} minutes for {day}")
+    lo = pd.Timestamp(day, tz=prices.index.tz)
+    hi = pd.Timestamp(pd.Timestamp(day) + pd.Timedelta(days=1), tz=prices.index.tz)
+    expected = pd.date_range(lo.tz_convert("UTC"), hi.tz_convert("UTC"), freq=step,
+                             inclusive="left")
+    if not prices.index.tz_convert("UTC").equals(expected):
+        raise IncompleteData(
+            f"prices for {day} are not the regular {minutes}-minute grid of the day: "
+            f"{len(prices)} points, {len(expected)} expected")
     return step.total_seconds() / 3600
 
 
 def plan_day(prices: pd.Series, zone: str, day: str, battery: Battery) -> Schedule:
     """Profit-maximising schedule for one local day at the published prices.
 
-    The battery ends the day at the state of charge it started with."""
+    Solved as a mixed-integer programme so that the battery never charges and discharges in the
+    same step. A plain linear programme can do both at negative prices, because the round-trip
+    loss then earns money, and the plan it returns cannot be dispatched. The day ends at the
+    state of charge it started with."""
     dt = require_complete_day(prices, day)
     price = prices.to_numpy(dtype=float)
     T, b = len(price), battery
     eta = np.sqrt(b.round_trip_eff)
     eye, lag = sparse.eye(T, format="csr"), sparse.eye(T, k=-1, format="csr")
-    a_eq = sparse.hstack([-eta * dt * eye, dt * eye / eta, eye - lag], format="csr")
-    b_eq = np.zeros(T)
-    b_eq[0] = b.soc_start_mwh
-    end = sparse.csr_matrix(([1.0], ([0], [3 * T - 1])), shape=(1, 3 * T))
-    a_eq = sparse.vstack([a_eq, end], format="csr")
-    b_eq = np.append(b_eq, b.soc_start_mwh)
-    a_ub = sparse.csr_matrix(np.concatenate([np.zeros(T), np.full(T, dt), np.zeros(T)])[None, :])
-    cost = np.concatenate([price * dt, -(price - b.degradation_eur_per_mwh) * dt, np.zeros(T)])
-    bounds = ([(0, b.power_mw)] * (2 * T)
-              + [(b.soc_min * b.energy_mwh, b.soc_max * b.energy_mwh)] * T)
-    res = linprog(cost, A_ub=a_ub, b_ub=[b.cycles_per_day * b.usable_mwh], A_eq=a_eq,
-                  b_eq=b_eq, bounds=bounds, method="highs")
-    if res.status != 0:
+    zeros = sparse.csr_matrix((T, T))
+
+    # variables: charge(T), discharge(T), soc(T), mode(T) with mode 1 = charging
+    # soc[t] - soc[t-1] - eta*dt*c[t] + dt*d[t]/eta = 0, soc[-1] = start
+    dynamics = sparse.hstack([-eta * dt * eye, dt * eye / eta, eye - lag, zeros], format="csr")
+    rhs = np.zeros(T)
+    rhs[0] = b.soc_start_mwh
+    end_row = sparse.csr_matrix(([1.0], ([0], [3 * T - 1])), shape=(1, 4 * T))
+    cycle_row = sparse.csr_matrix(
+        np.concatenate([np.zeros(T), np.full(T, dt), np.zeros(2 * T)])[None, :])
+    charge_only_if_mode = sparse.hstack([eye, zeros, zeros, -b.power_mw * eye], format="csr")      # c - P*u <= 0
+    discharge_only_if_not = sparse.hstack([zeros, eye, zeros, b.power_mw * eye], format="csr")    # d + P*u <= P
+
+    a = sparse.vstack([dynamics, end_row, cycle_row, charge_only_if_mode, discharge_only_if_not],
+                      format="csr")
+    lb = np.concatenate([rhs, [b.soc_start_mwh], [-np.inf], np.full(T, -np.inf), np.full(T, -np.inf)])
+    ub = np.concatenate([rhs, [b.soc_start_mwh], [b.cycles_per_day * b.usable_mwh],
+                         np.zeros(T), np.full(T, b.power_mw)])
+    cost = np.concatenate([price * dt, -(price - b.degradation_eur_per_mwh) * dt, np.zeros(2 * T)])
+    lower = np.concatenate([np.zeros(2 * T), np.full(T, b.soc_min * b.energy_mwh), np.zeros(T)])
+    upper = np.concatenate([np.full(2 * T, b.power_mw), np.full(T, b.soc_max * b.energy_mwh),
+                            np.ones(T)])
+    integrality = np.concatenate([np.zeros(3 * T), np.ones(T)])
+    res = milp(cost, constraints=LinearConstraint(a, lb, ub), integrality=integrality,
+               bounds=Bounds(lower, upper), options={"time_limit": 30})
+    if res.x is None:
         raise RuntimeError(f"planner failed: {res.message}")
     charge, discharge = np.clip(res.x[:T], 0, None), np.clip(res.x[T:2 * T], 0, None)
-    # the optimiser may charge and discharge in the same step when prices are equal; net it out
-    both = np.minimum(charge, discharge)
-    charge, discharge = charge - both, discharge - both
+    charge[charge < 1e-9] = 0.0
+    discharge[discharge < 1e-9] = 0.0
     return Schedule(zone=zone, day=day, starts=tuple(ts.isoformat() for ts in prices.index),
                     dt_hours=dt, charge_mw=tuple(float(x) for x in charge),
                     discharge_mw=tuple(float(x) for x in discharge),

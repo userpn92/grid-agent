@@ -1,10 +1,11 @@
 """The agent loop: ask the model, run its tool calls through the gate, repeat.
 
-The loop knows nothing about batteries. It enforces limits (steps and cost), records every event
-and returns what happened. What the agent is allowed to do is decided by `ToolBox` and `Gate`,
-not by the prompt below."""
+The loop knows nothing about batteries. It enforces limits (steps, cost, tokens and tool calls per
+turn), records every event and returns what happened. What the agent is allowed to do is decided
+by `ToolBox` and `Gate`, not by the prompt below."""
 from __future__ import annotations
 
+import copy
 import json
 import time
 import uuid
@@ -26,6 +27,8 @@ say so instead of guessing."""
 
 @dataclass
 class RunResult:
+    """`steps` and `usage` are cumulative over a run and its resumptions. `tool_calls` lists the
+    calls made by this invocation only."""
     run_id: str
     status: str                  # completed | awaiting_approval | max_steps | budget_exceeded | model_error
     final_text: str
@@ -41,19 +44,28 @@ class RunResult:
 
 async def run_agent(task: str, model: Model, toolbox: ToolBox, log: RunLog, *,
                     system: str = SYSTEM, max_steps: int = 12, max_cost_usd: float = 0.50,
-                    messages: list[dict] | None = None, run_id: str | None = None) -> RunResult:
-    run_id = run_id or uuid.uuid4().hex[:8]
-    if messages is None:
+                    max_total_tokens: int = 200_000, max_tool_calls_per_turn: int = 8,
+                    prior: RunResult | None = None, run_id: str | None = None) -> RunResult:
+    """Run the agent on `task`. To resume after a human decision, pass the earlier result as
+    `prior`: the conversation continues and the step, cost and token limits keep counting from
+    where the first run stopped, so resuming never buys a fresh budget."""
+    if prior is not None:
+        run_id, usage, first_step = prior.run_id, copy.copy(prior.usage), prior.steps
+        msgs = list(prior.messages) + [{"role": "user", "content": task}]
+    else:
+        run_id = run_id or uuid.uuid4().hex[:8]
+        usage, first_step = Usage(), 0
         msgs = [{"role": "system", "content": system}, {"role": "user", "content": task}]
-    else:                                   # resuming after a human decision
-        msgs = list(messages) + [{"role": "user", "content": task}]
-    specs, usage, calls = toolbox.specs(), Usage(), []
-    started, status, final = time.monotonic(), "max_steps", ""
-    log.event(run_id, "start", task=fingerprint(task), resumed=messages is not None)
 
-    steps = 0
-    for steps in range(1, max_steps + 1):
-        if usage.cost_usd > max_cost_usd:
+    def over_budget() -> bool:
+        return usage.cost_usd > max_cost_usd or usage.total_tokens > max_total_tokens
+
+    specs, calls = toolbox.specs(), []
+    started, status, final, steps = time.monotonic(), "max_steps", "", first_step
+    log.event(run_id, "start", task=fingerprint(task), resumed=prior is not None)
+
+    for steps in range(first_step + 1, max_steps + 1):
+        if over_budget():
             status = "budget_exceeded"; break
         try:
             turn = await model.next(msgs, specs)
@@ -63,7 +75,10 @@ async def run_agent(task: str, model: Model, toolbox: ToolBox, log: RunLog, *,
         usage.add(turn.usage)
         log.event(run_id, "model", step=steps, tool_calls=len(turn.tool_calls),
                   input_tokens=turn.usage.input_tokens, output_tokens=turn.usage.output_tokens,
-                  cost_usd=turn.usage.cost_usd, seconds=round(turn.usage.model_seconds, 3))
+                  cost_usd=turn.usage.cost_usd, cost_known=turn.usage.cost_known,
+                  seconds=round(turn.usage.model_seconds, 3))
+        if over_budget():                   # stop BEFORE any tool of an over-budget turn runs
+            status = "budget_exceeded"; break
         assistant = {"role": "assistant", "content": turn.text or None}
         if turn.tool_calls:
             assistant["tool_calls"] = [
@@ -75,17 +90,22 @@ async def run_agent(task: str, model: Model, toolbox: ToolBox, log: RunLog, *,
             final = turn.text
             status = "awaiting_approval" if toolbox.pending else "completed"
             break
-        for c in turn.tool_calls:
-            t0 = time.monotonic()
-            result = await toolbox.call(c.name, c.args)
-            seconds = round(time.monotonic() - t0, 3)
+        for i, c in enumerate(turn.tool_calls):
+            if i >= max_tool_calls_per_turn:        # every call must be answered, none is run
+                content, outcome, seconds = (f"Not run: more than {max_tool_calls_per_turn} tool "
+                                             "calls in one turn.", "error", 0.0)
+            else:
+                t0 = time.monotonic()
+                result = await toolbox.call(c.name, c.args)
+                content, outcome, seconds = result.content, result.outcome, round(time.monotonic() - t0, 3)
             calls.append({"step": steps, "tool": c.name, "args": c.args,
-                          "outcome": result.outcome, "seconds": seconds})
-            log.event(run_id, "tool", step=steps, tool=c.name, args=c.args, outcome=result.outcome,
-                      result=fingerprint(result.content), seconds=seconds)
-            msgs.append({"role": "tool", "tool_call_id": c.id, "content": result.content})
+                          "outcome": outcome, "seconds": seconds})
+            log.event(run_id, "tool", step=steps, tool=c.name, args=c.args, outcome=outcome,
+                      result=fingerprint(content), seconds=seconds)
+            msgs.append({"role": "tool", "tool_call_id": c.id, "content": content})
     wall = time.monotonic() - started
     log.event(run_id, "end", status=status, steps=steps, tool_calls=len(calls),
-              cost_usd=round(usage.cost_usd, 6), input_tokens=usage.input_tokens,
-              output_tokens=usage.output_tokens, wall_seconds=round(wall, 3))
+              cost_usd=round(usage.cost_usd, 6), cost_known=usage.cost_known,
+              input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
+              wall_seconds=round(wall, 3), log_errors=log.errors)
     return RunResult(run_id, status, final, steps, calls, usage, wall, msgs)

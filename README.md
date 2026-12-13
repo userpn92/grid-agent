@@ -85,12 +85,16 @@ pytest                        # unit, loop, model-adapter and mutation tests
 python -m grid_agent.evals    # the evaluation gate
 ```
 
-The evaluation uses synthetic prices (`evals/make_data.py`), so it needs no key and no network.
+The evaluation uses synthetic prices generated at run time (`grid_agent.evaldata`), so it needs no key and no network.
 Live mode needs an API key in the environment variable named by `--key-env`.
 
 ## Limits
 
 - The dispatch queue is a simulation. Nothing leaves the machine.
+- An approval is consumed when the gate accepts the submission. If the queue then fails, the
+  approval is gone and a human must approve again.
+- When the model API reports no cost and no price is configured, the cost limit cannot work and
+  the token limit is the only budget guard.
 - Approvals live in the orchestrating process. A run can pause and resume inside one process but
   not across restarts, and there is no approval UI beyond calling `ToolBox.approve`.
 - The planner schedules against the published day-ahead prices, so the revenue it reports is what

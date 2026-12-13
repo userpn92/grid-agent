@@ -14,14 +14,18 @@ from pathlib import Path
 class RunLog:
     def __init__(self, directory: Path | str | None):
         self._dir = Path(directory) if directory else None
+        self.errors = 0          # events that could not be written; the run goes on and this shows it
 
     def event(self, run_id: str, kind: str, **fields) -> None:
         if self._dir is None:
             return
-        self._dir.mkdir(parents=True, exist_ok=True)
         record = {"ts": round(time.time(), 3), "run": run_id, "event": kind, **fields}
-        with (self._dir / f"{run_id}.jsonl").open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        try:
+            self._dir.mkdir(parents=True, exist_ok=True)
+            with (self._dir / f"{run_id}.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except OSError:
+            self.errors += 1
 
     def read(self, run_id: str) -> list[dict]:
         path = (self._dir or Path(".")) / f"{run_id}.jsonl"

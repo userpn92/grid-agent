@@ -64,3 +64,30 @@ def halve_last_discharge(s):
 def test_unphysical_schedules_are_rejected(change, message):
     with pytest.raises(ScheduleError, match=message):
         check_schedule(change(base_schedule()))
+
+
+def test_negative_price_days_never_charge_and_discharge_at_once():
+    import numpy as np
+    import pandas as pd
+    rng = np.random.default_rng(7)
+    for _ in range(20):
+        base = day_prices("2026-01-15")
+        p = pd.Series(rng.uniform(-80, 120, len(base)), index=base.index)
+        s = plan_day(p, "GR", "2026-01-15", B)
+        check_schedule(s)
+        assert all(not (c > 1e-6 and d > 1e-6) for c, d in zip(s.charge_mw, s.discharge_mw))
+
+
+def test_digest_covers_the_prices():
+    s = plan_day(day_prices("2026-01-15"), "GR", "2026-01-15", B)
+    other = replace(s, prices=tuple(x + 1 for x in s.prices))
+    assert s.digest() != other.digest()
+
+
+def test_duplicates_and_extra_points_are_refused():
+    p = day_prices("2026-01-15")
+    import pandas as pd
+    with pytest.raises(IncompleteData):
+        plan_day(pd.concat([p, p.iloc[:1]]).sort_index(), "GR", "2026-01-15", B)
+    with pytest.raises(IncompleteData):
+        plan_day(p.tz_localize(None), "GR", "2026-01-15", B)
